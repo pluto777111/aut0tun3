@@ -1,0 +1,8 @@
+{
+  "id": "aut0tun3",
+  "name": "aut0tun3",
+  "description": "Monophonic pitch correction, octave shift and soft saturation on External Audio.",
+  "claims": [],
+  "actions": [],
+  "live_input": { "controls": true, "details": true }
+}

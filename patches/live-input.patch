@@ -1,0 +1,1413 @@
+diff --git a/sdk/include/opxy/live_input.hpp b/sdk/include/opxy/live_input.hpp
+index 3e8b2525..fb33572a 100644
+--- a/sdk/include/opxy/live_input.hpp
++++ b/sdk/include/opxy/live_input.hpp
+@@ -1,13 +1,45 @@
+ #pragma once
+ #include "types.hpp"
++#include "transport.hpp"
+ 
+ namespace opxy { namespace live_input {
+ 
++// Optional: an extension may define, in its own namespace,
++//   const char* choice_caption(u32 row, const u32* choices);
++// returning the caption to show for a row's current choice, given every row's
++// choice (Controls order), or null for the row's own. Lets a row read "-" while
++// another row makes it irrelevant. Without one, this fallback is chosen.
++struct AnyRow { constexpr AnyRow(u32) {} };
++inline const char* choice_caption(AnyRow, const u32*) { return nullptr; }
++// The SDK's entry point, which the generated adapter defines.
++extern "C" const char* sdk_live_input_choice_caption(u32 row, const u32* choices)
++    __asm__("sdk_live_input_choice_caption");
++
++// The sequencer's tempo, position (96 ticks per quarter) and play state, for
++// the audio side (prepare and process). Read when called.
++Transport transport();
++
+ // Rows 0–2 are encoders 2–4 on page one. Rows 3–6 are encoders
+ // 1–4 on page two. An empty row has no label or choices.
+ constexpr u32 first_rows = 3, second_rows = 4, row_count = first_rows + second_rows;
+ constexpr u32 choice_bits = 18, max_choices = 32;
+ struct Row { const char* label; const char* const* labels; u32 count, initial; };
++// Optional detail settings on External Audio's M2 tab (extension.json
++// "live_input": {"controls": true, "details": true}, constexpr input_extras): a double press of M2 opens the
++// first page, each further M2 press the next, and after the last it closes.
++// Encoders 1-4 edit rows 0-3. Setting index = page * extra_rows + row.
++constexpr u32 extra_pages = 4, extra_rows = 4, extra_count = extra_pages * extra_rows;
++struct ExtraPage { Row rows[extra_rows]; };
++struct Extras {
++    ExtraPage pages[extra_pages];
++    const char* more_hint;  // last row of every page but the last
++    const char* close_hint; // last row of the last page
++    // Optional on/off setting toggled by a click of encoder 3 on the M1 tab (or
++    // with the M2 page open), announced as toggle_on or toggle_off. It starts
++    // on; Parameters::toggled is nonzero once it is off. Null: no toggle.
++    const char* toggle_on;
++    const char* toggle_off;
++};
+ struct Controls {
+     Row rows[row_count];
+     const char* first_page_hint;
+@@ -16,6 +48,8 @@ struct Controls {
+ struct Parameters {
+     u32 choices[row_count]; // indices in Controls row order
+     u32 brain; // current pitch-class mask, or zero when unavailable
++    u32 extras[extra_count]; // indices in Extras order; initial values until edited
++    u32 toggled; // nonzero while the Extras toggle (encoder 3 click) is off
+ };
+ 
+ constexpr u32 width(u32 count) {
+@@ -36,14 +70,59 @@ constexpr bool row_valid(const Row& row, const char* hint) {
+ constexpr bool has_rows(const Controls& controls, u32 from, u32 end) {
+     return from < end && (controls.rows[from].count || has_rows(controls, from + 1, end));
+ }
+-constexpr bool rows_valid(const Controls& controls, u32 i, u32 remaining) {
++constexpr bool rows_valid(const Controls& controls, u32 i) {
+     return i == row_count || (row_valid(controls.rows[i], i == first_rows - 1 ? controls.second_page_hint :
+-        i == row_count - 1 ? controls.first_page_hint : nullptr) &&
+-        width(controls.rows[i].count) <= remaining &&
+-        rows_valid(controls, i + 1, remaining - width(controls.rows[i].count)));
++        i == row_count - 1 ? controls.first_page_hint : nullptr) && rows_valid(controls, i + 1));
++}
++constexpr u32 packed_width(const Controls& controls, u32 i = 0) {
++    return i == row_count ? 0 : width(controls.rows[i].count) + packed_width(controls, i + 1);
++}
++// A compact packet (packed_width above choice_bits) stores its code plus one, so
++// that an empty packet means "nothing published" rather than all defaults.
++constexpr bool choices_fit_packet(const Controls& controls, u32 i, u32 remaining) {
++    return remaining > 0 && (i == row_count ||
++        choices_fit_packet(controls, i + 1, remaining / (controls.rows[i].count ? controls.rows[i].count : 1)));
++}
++// Extra settings travel as single (index, choice) words in the codes a compact
++// packet leaves unused: field = packet_codes + 1 + index * 32 + choice.
++constexpr u32 packet_codes(const Controls& controls, u32 i = 0) {
++    return i == row_count ? 1 : (controls.rows[i].count ? controls.rows[i].count : 1) * packet_codes(controls, i + 1);
++}
++constexpr u32 extra_base(const Controls& controls) { return packet_codes(controls) + 1; }
++// Total bypass (a click of encoder 4 on External Audio) travels as two more
++// codes after the detail words: field = extra_base + bypass_offset + on; the
++// encoder 3 toggle as two after those: field = extra_base + bypass_offset + 2 + off.
++constexpr u32 bypass_offset = extra_count * max_choices;
++constexpr bool bypass_available(const Controls& controls) {
++    return packed_width(controls) > choice_bits &&
++        extra_base(controls) + bypass_offset + 4 <= (1u << choice_bits) - 1;
++}
++constexpr bool toggle_available(const Extras& extras) {
++    return extras.toggle_on && extras.toggle_off;
++}
++constexpr bool has_page(const Extras& extras, u32 page, u32 row = 0) {
++    return row < extra_rows && (extras.pages[page].rows[row].count || has_page(extras, page, row + 1));
++}
++constexpr u32 last_row(const ExtraPage& page, u32 i = extra_rows) {
++    return i == 0 ? extra_rows : page.rows[i - 1].count ? i - 1 : last_row(page, i - 1);
++}
++constexpr bool page_rows_valid(const Extras& extras, u32 page, u32 row = 0) {
++    return row == extra_rows || (row_valid(extras.pages[page].rows[row],
++        row == last_row(extras.pages[page]) ? (page + 1 == extra_pages || !has_page(extras, page + 1)
++            ? extras.close_hint : extras.more_hint) : nullptr) &&
++        page_rows_valid(extras, page, row + 1));
+ }
+ constexpr bool valid_controls(const Controls& controls) {
+-    return has_rows(controls, 0, first_rows) && rows_valid(controls, 0, choice_bits);
++    return has_rows(controls, 0, first_rows) && rows_valid(controls, 0) &&
++        choices_fit_packet(controls, 0, packed_width(controls) > choice_bits ? (1u << choice_bits) - 1 : 1u << choice_bits);
++}
++// Detail pages need a compact choices packet with room above it for every
++// (index, choice) word, a first page, and both hints.
++constexpr bool valid_extras(const Controls& controls, const Extras& extras, u32 page = 0) {
++    return page == extra_pages ? packed_width(controls) > choice_bits && has_page(extras, 0) &&
++            bypass_available(controls) &&
++            extras.more_hint && extras.close_hint
++        : page_rows_valid(extras, page) && valid_extras(controls, extras, page + 1);
+ }
+ 
+ }}
+diff --git a/sdk/platform/opxy-1.2.1/aux_tracks.cpp b/sdk/platform/opxy-1.2.1/aux_tracks.cpp
+index 1e6572ea..0bdb8556 100644
+--- a/sdk/platform/opxy-1.2.1/aux_tracks.cpp
++++ b/sdk/platform/opxy-1.2.1/aux_tracks.cpp
+@@ -77,6 +77,7 @@ void sdk_aux_machine_menu() __asm__(AUX_MENU_SYMBOL);
+ opxy::u32 sdk_aux_shift_track(opxy::u32 controller, opxy::u32 track) __asm__("sdk_aux_shift_track");
+ opxy::i32 sdk_aux_page() __asm__("sdk_aux_page");
+ opxy::u32 sdk_aux_key(opxy::u32, const opxy::u32*) __asm__("sdk_aux_key");
++opxy::u32 sdk_live_input_aux_key(opxy::u32) __asm__("sdk_live_input_aux_key");
+ opxy::u32 sdk_aux_machine_turn(opxy::u32, opxy::u32, opxy::u32) __asm__(AUX_TURN_SYMBOL);
+ opxy::u32 sdk_effect_turn(opxy::u32, opxy::u32, opxy::u32, opxy::u32) __asm__("sdk_effect_turn");
+ const char* sdk_aux_lfo_label(opxy::u32 track, opxy::u32 slot) __asm__("sdk_aux_lfo_label");
+@@ -566,6 +567,8 @@ i32 sdk_aux_page() {
+ // 0 delegates; 1/2 return stock's page-key/click result (0/1) from the stub.
+ u32 sdk_aux_key(u32 controller, const u32* event) {
+     const u32 track = byte(kSelectedTrack);
++    // External Audio's M2 detail page (live_input_menu.cpp) sees its page keys first.
++    if (track == 12 && event && sdk_live_input_aux_key(event[0])) return 1;
+     const ControlMachine* m = holder(track);
+     if (!m || !event) return 0;
+     const u32 key = event[0];
+diff --git a/sdk/platform/opxy-1.2.1/input_monitor_ui.cpp b/sdk/platform/opxy-1.2.1/input_monitor_ui.cpp
+index e2548fc4..74f438b1 100644
+--- a/sdk/platform/opxy-1.2.1/input_monitor_ui.cpp
++++ b/sdk/platform/opxy-1.2.1/input_monitor_ui.cpp
+@@ -6,6 +6,10 @@ extern "C" {
+ opxy::u32 sdk_live_input_page() __asm__("sdk_live_input_page");
+ const char* sdk_live_input_caption(opxy::u32, bool) __asm__("sdk_live_input_caption");
+ const char* sdk_live_input_page_hint() __asm__("sdk_live_input_page_hint");
++opxy::u32 sdk_live_input_extra_page() __asm__("sdk_live_input_extra_page");
++const char* sdk_live_input_extra_caption(opxy::u32, bool) __asm__("sdk_live_input_extra_caption");
++const char* sdk_live_input_extra_hint(opxy::u32) __asm__("sdk_live_input_extra_hint");
++const char* sdk_live_input_flash() __asm__("sdk_live_input_flash");
+ }
+ using namespace opxy;
+ using namespace opxy::platform;
+@@ -35,13 +39,18 @@ void caption(u32 row, const char* label, const char* value, const char* hint = n
+ }
+ }
+ void sdk_input_monitor_frame(u32 painted, u32 selected) {
+-    if (selected != 63) { visible = false; return; }
+-    const u32 page = sdk_live_input_page();
+-    const bool extra = page == 2;
++    // The M2 detail page (a double press of M2) stays open without Shift, over
++    // the M2 tab's page 66; the Shift pages are over the M1 tab's page 63.
++    const bool detail = sdk_live_input_extra_page() != 0;
++    if (selected != (detail ? 66u : 63u)) { visible = false; return; }
++    const u32 page = detail ? 0 : sdk_live_input_page();
++    const bool extra = page == 2 || detail;
+     const bool tilt = !extra && sdk_input_monitor_shift_visible();
+-    const bool tune = page != 0;
+-    if (!tilt && !tune) { visible = false; return; }
+-    if (painted != 63) return;
++    const bool tune = page != 0 || detail;
++    // A bypass click with no overlay open: one centered row for 1.2 s.
++    const char* flash = !tilt && !tune ? sdk_live_input_flash() : nullptr;
++    if (!tilt && !tune && !flash) { visible = false; return; }
++    if (painted != selected) return;
+     if (!constructed) {
+         // Page zero does not register or replace stock's send screen.
+         stock<void(Popup*,u32,const char*)>(0x8d520844)(&popup, 0, "fx_send.svg");
+@@ -60,9 +69,10 @@ void sdk_input_monitor_frame(u32 painted, u32 selected) {
+     popup.svg = document;
+     const i32 center = tune ? (tilt || extra ? 0 : -20) : 60;
+     for (u32 i = 0; i < 4; ++i) {
+-        const bool monitor_row = i == 0 && tilt;
+-        const bool processor_row = tune && (extra || i != 0) &&
+-                                   sdk_live_input_caption(i, true) && sdk_live_input_caption(i, false);
++        const bool monitor_row = i == 0 && (tilt || flash);
++        const bool processor_row = detail
++            ? sdk_live_input_extra_caption(i, true) && sdk_live_input_extra_caption(i, false)
++            : tune && (extra || i != 0) && sdk_live_input_caption(i, true) && sdk_live_input_caption(i, false);
+         const bool shown = monitor_row || processor_row;
+         if (!shown && popup.values[i]) set_text(popup.values[i], "");
+         if (popup.icons[i]) popup.icons[i]->visible = 0;
+@@ -74,11 +84,16 @@ void sdk_input_monitor_frame(u32 painted, u32 selected) {
+         matrix[7] = center * 1024 + input_monitor_popup::motion_q10(popup.motion[i]);
+         stock<void(void*,const i32*)>(0x8d5f06a6)(popup.rows[i], matrix);
+     }
++    if (flash) caption(0, "aut0tun3", flash);
+     if (tilt) {
+         const auto* text = opxy::platform::extensions_monitor_text();
+         if (text) caption(0, text->title, text->choices[sdk_input_monitor_choice() != 0]);
+     }
+-    if (tune) {
++    if (detail) {
++        for (u32 row = 0; row < 4; ++row)
++            caption(row, sdk_live_input_extra_caption(row, true), sdk_live_input_extra_caption(row, false),
++                    sdk_live_input_extra_hint(row));
++    } else if (tune) {
+         const char* hint = sdk_live_input_page_hint();
+         for (u32 row = extra ? 0 : 1; row < 4; ++row)
+             caption(row, sdk_live_input_caption(row, true), sdk_live_input_caption(row, false),
+diff --git a/sdk/platform/opxy-1.2.1/live_input_menu.cpp b/sdk/platform/opxy-1.2.1/live_input_menu.cpp
+index 2d19887a..aff08eb6 100644
+--- a/sdk/platform/opxy-1.2.1/live_input_menu.cpp
++++ b/sdk/platform/opxy-1.2.1/live_input_menu.cpp
+@@ -4,13 +4,20 @@
+ 
+ extern "C" {
+ const opxy::live_input::Controls* sdk_live_input_controls() __asm__("sdk_live_input_controls");
++const opxy::live_input::Extras* sdk_live_input_extras() __asm__("sdk_live_input_extras");
+ opxy::u32 sdk_live_input_page() __asm__("sdk_live_input_page");
+ bool sdk_live_input_toggle_page() __asm__("sdk_live_input_toggle_page");
+ bool sdk_live_input_turn(opxy::u32, const opxy::i32*) __asm__("sdk_live_input_turn");
+ const char* sdk_live_input_caption(opxy::u32, bool) __asm__("sdk_live_input_caption");
+ const char* sdk_live_input_page_hint() __asm__("sdk_live_input_page_hint");
+ void sdk_live_input_publish() __asm__("sdk_live_input_publish");
++void sdk_live_input_tick() __asm__("sdk_live_input_tick");
+ opxy::u32 sdk_live_input_option_bits() __asm__("sdk_live_input_option_bits");
++opxy::u32 sdk_live_input_aux_key(opxy::u32) __asm__("sdk_live_input_aux_key");
++opxy::u32 sdk_live_input_extra_page() __asm__("sdk_live_input_extra_page");
++const char* sdk_live_input_extra_caption(opxy::u32, bool) __asm__("sdk_live_input_extra_caption");
++const char* sdk_live_input_extra_hint(opxy::u32) __asm__("sdk_live_input_extra_hint");
++const char* sdk_live_input_flash() __asm__("sdk_live_input_flash");
+ }
+ 
+ namespace {
+@@ -24,6 +31,98 @@ u32 selected[live_input::row_count];
+ u32 automatic_scale;
+ bool initialized, extra_page;
+ 
++// The M2 detail page: aux tab 1 of track 12, opened by a double press of M2.
++constexpr u32 m2_key = 7, m2_tab = 1, double_press_us = 350000;
++// Each detail word stays in place long enough for the audio side to read it
++// (it reads every 1.45 ms block) before the choices packet returns.
++constexpr u32 extra_hold_us = 30000;
++using Time = __UINT64_TYPE__;
++u32 extra_selected[live_input::extra_count];
++u32 extra_pending;          // settings waiting to be sent, one bit each
++u32 extra_shown;            // open page plus one, or zero
++Time last_m2, extra_sent_at;
++bool extras_initialized, extra_holding;
++u32 extra_word;
++
++// Total bypass: a click of encoder 4 (aux key 13) on External Audio's M1 tab,
++// or while the M2 page is open. It is sent like a detail setting (pending bit
++// 16) and announced for 1.2 s.
++constexpr u32 encoder4_click = 13, bypass_pending = 1u << live_input::extra_count;
++constexpr u32 flash_us = 1200000;
++bool bypassed;
++Time flash_until;
++const char* flash_text;
++
++// The extension's on/off toggle: a click of encoder 3 (aux key 12) where the
++// bypass click works; pending bit 17, announced like the bypass.
++constexpr u32 encoder3_click = 12, toggle_pending = 2u << live_input::extra_count;
++bool toggled;
++
++// Input source guard. Stock sometimes switches External Audio's source to the
++// internal mic when a project loads, which feeds back through speakers. For
++// 1.5 s after each load (or a new project) a source that has become the mic is
++// put back to the one in use before, or line in when there was none (power-on)
++// and stored in the project, as stock's own encoder would (8d5acf28). A mic
++// chosen before the load is left alone, as is one chosen after the 1.5 s.
++// The source is track 12's word 0, a fifth of the range per source: 0 mic,
++// 1 headset mic, 2 line in, 3 USB (the audio side's quantizer, 8d50fdf4).
++constexpr u32 project_loading = 0x840a0524 + 4, project_object = 0x840a0524;
++constexpr u32 source_index = 0, mic_source = 0;
++constexpr i32 line_in_value = 0x40000000; // the middle of line in's fifth
++constexpr Time source_guard_us = 1500000;
++bool source_load_seen = true; // Power-on counts as a load.
++bool source_known;
++i32 source_before;
++u32 source_project;
++Time source_guard_until;
++
++Time now();
++
++u32 source_of(i32 value) {
++    return ((static_cast<u32>(value) >> 8) * 5u) >> 23;
++}
++
++void guard_source() {
++    const u32 project = word(project_object);
++    if (project != source_project) {
++        source_project = project;
++        source_load_seen = true;
++    }
++    const u32 address = gui_parameters + 0x4080 + (track * words + source_index) * 4;
++    const i32 value = static_cast<i32>(word(address));
++    const Time time = now();
++    if (source_load_seen) {
++        source_load_seen = false;
++        source_guard_until = time + source_guard_us;
++    }
++    if (source_guard_until && time >= source_guard_until) source_guard_until = 0;
++    if (source_guard_until && source_of(value) == mic_source &&
++        !(source_known && source_of(source_before) == mic_source)) {
++        const i32 wanted = source_known ? source_before : line_in_value;
++        // The stored (saved) value, then the live one, published to the audio side.
++        *at<volatile i32>(stock<u32(u32)>(0x8d587708)(track) + 0x3864 + source_index * 4) = wanted;
++        stock<void(u32, u32, u32, i32)>(0x8d5acf28)(gui_parameters, track, source_index, wanted);
++        return;
++    }
++    source_before = value;
++    source_known = true;
++}
++
++// Shift latch: a tap of Shift (released within 400 ms, with no turn or page key
++// meanwhile) on External Audio's M1 tab keeps the Shift pages open without
++// holding it. Each further tap moves to the next page; a tap on the last page
++// closes them, back to the M1 tab's own page. Another tab or track closes them.
++// Holding Shift still shows them as before.
++constexpr Time shift_tap_us = 400000;
++bool latched, shift_was_held, shift_used;
++Time shift_down;
++
++Time now() {
++    Time time = 0;
++    stock<void(Time*)>(0x8d5be3a0)(&time);
++    return time;
++}
++
+ const live_input::Controls* shift_controls() {
+     const auto* controls = sdk_live_input_controls();
+     if (controls && !initialized) {
+@@ -37,6 +136,26 @@ bool has_extra(const live_input::Controls& controls) {
+     return live_input::has_rows(controls, live_input::first_rows, live_input::row_count);
+ }
+ 
++const live_input::Extras* extras() {
++    const auto* result = shift_controls() ? sdk_live_input_extras() : nullptr;
++    if (result && !extras_initialized) {
++        for (u32 i = 0; i < live_input::extra_count; ++i)
++            extra_selected[i] = result->pages[i / live_input::extra_rows].rows[i % live_input::extra_rows].initial;
++        extras_initialized = true;
++    }
++    return result;
++}
++
++bool extra_visible() {
++    return extra_shown && byte(kSelectedTrack) == track && word(selected_page) == m2_tab && extras();
++}
++
++u32 next_page(const live_input::Extras& extras, u32 page) {
++    while (++page < live_input::extra_pages)
++        if (live_input::has_page(extras, page)) return page;
++    return live_input::extra_pages;
++}
++
+ u32 row_for(u32 encoder) {
+     return extra_page ? live_input::first_rows + encoder :
+         encoder ? encoder - 1 : live_input::row_count;
+@@ -57,6 +176,20 @@ u32 brain_scale() {
+     return 1 + base + 12 * family;
+ }
+ 
++bool step_extra(u32 index, u32 count, const i32* event) {
++    if (event && event[0]) {
++        u32& value = extra_selected[index];
++        const u32 before = value;
++        if (event[0] > 0 && value + 1 < count) ++value;
++        if (event[0] < 0 && value) --value;
++        if (value != before) {
++            extra_pending |= 1u << index;
++            sdk_live_input_publish();
++        }
++    }
++    return true;
++}
++
+ bool step(u32& value, u32 count, const i32* event) {
+     if (event && event[0]) {
+         if (event[0] > 0 && value + 1 < count) ++value;
+@@ -68,14 +201,18 @@ bool step(u32& value, u32 count, const i32* event) {
+ 
+ }
+ 
++bool on_m1_tab() {
++    return byte(kSelectedTrack) == track && word(selected_page) == 0;
++}
++
+ opxy::u32 sdk_live_input_page() {
+-    if (byte(kSelectedTrack) != track || word(selected_page) != 0 ||
+-        !shift_held() || !shift_controls()) return 0;
++    if (!on_m1_tab() || !(shift_held() || latched) || !shift_controls()) return 0;
+     return extra_page ? 2 : 1;
+ }
+ 
+ bool sdk_live_input_toggle_page() {
+     if (!sdk_live_input_page() || !has_extra(*shift_controls())) return false;
++    shift_used = true;
+     extra_page = !extra_page;
+     return true;
+ }
+@@ -83,10 +220,99 @@ bool sdk_live_input_toggle_page() {
+ const char* sdk_live_input_page_hint() {
+     const auto* controls = shift_controls();
+     if (!controls || !has_extra(*controls)) return nullptr;
++    if (bypassed) return "Bypassed"; // In place of the page hint while bypassed.
+     return extra_page ? controls->first_page_hint : controls->second_page_hint;
+ }
+ 
++opxy::u32 sdk_live_input_extra_page() {
++    if (!extra_visible()) return 0;
++    return extra_shown;
++}
++
++// Track 12's aux page keys (6-9 for M1-M4), before stock. Returns nonzero to
++// take the key from stock: only M2 presses while the detail page is open.
++opxy::u32 sdk_live_input_aux_key(opxy::u32 key) {
++    if (byte(kSelectedTrack) != track) return 0;
++    if (shift_held()) shift_used = true;
++    if (key == encoder4_click) {
++        const auto* controls = shift_controls();
++        if (!controls || !live_input::bypass_available(*controls) ||
++            (word(selected_page) != 0 && !extra_visible())) return 0;
++        bypassed = !bypassed;
++        extra_pending |= bypass_pending;
++        flash_text = bypassed ? "Bypassed" : "Active";
++        flash_until = now() + flash_us;
++        sdk_live_input_publish();
++        return 2; // Handled, as stock's own clicks report.
++    }
++    if (key == encoder3_click) {
++        const auto* controls = shift_controls();
++        const auto* details = extras();
++        if (!controls || !details || !live_input::bypass_available(*controls) ||
++            !live_input::toggle_available(*details) ||
++            (word(selected_page) != 0 && !extra_visible())) return 0;
++        toggled = !toggled;
++        extra_pending |= toggle_pending;
++        flash_text = toggled ? details->toggle_off : details->toggle_on;
++        flash_until = now() + flash_us;
++        sdk_live_input_publish();
++        return 2;
++    }
++    if (!extras()) return 0;
++    if (key < 6 || key > 9) return 0;
++    if (key != m2_key) {
++        extra_shown = 0;
++        last_m2 = 0;
++        return 0;
++    }
++    if (extra_visible()) {
++        const u32 page = next_page(*extras(), extra_shown - 1);
++        extra_shown = page < live_input::extra_pages ? page + 1 : 0;
++        last_m2 = 0;
++        return 1;
++    }
++    extra_shown = 0;
++    const Time time = now();
++    if (last_m2 && time - last_m2 <= double_press_us && live_input::has_page(*extras(), 0)) {
++        extra_shown = 1;
++        last_m2 = 0;
++    } else {
++        last_m2 = time;
++    }
++    return 0;
++}
++
++// The bypass announcement, or null once it has shown for 1.2 s.
++const char* sdk_live_input_flash() {
++    if (!flash_until || byte(kSelectedTrack) != track) return nullptr;
++    if (now() >= flash_until) { flash_until = 0; return nullptr; }
++    return flash_text;
++}
++
++const char* sdk_live_input_extra_caption(opxy::u32 row, bool label) {
++    if (row >= live_input::extra_rows || !extra_visible()) return nullptr;
++    const auto& spec = extras()->pages[extra_shown - 1].rows[row];
++    if (!spec.count) return nullptr;
++    return label ? spec.label : spec.labels[extra_selected[(extra_shown - 1) * live_input::extra_rows + row]];
++}
++
++const char* sdk_live_input_extra_hint(opxy::u32 row) {
++    if (!extra_visible()) return nullptr;
++    const auto& set = *extras();
++    const u32 page = extra_shown - 1;
++    if (row != live_input::last_row(set.pages[page])) return nullptr;
++    if (bypassed) return "Bypassed";
++    return next_page(set, page) < live_input::extra_pages ? set.more_hint : set.close_hint;
++}
++
+ bool sdk_live_input_turn(opxy::u32 encoder, const opxy::i32* event) {
++    if (shift_held()) shift_used = true;
++    if (encoder < 8 && sdk_live_input_extra_page()) {
++        const u32 index = (extra_shown - 1) * live_input::extra_rows + encoder % 4;
++        const auto& spec = extras()->pages[extra_shown - 1].rows[encoder % 4];
++        if (!spec.count) return true;
++        return step_extra(index, spec.count, event);
++    }
+     if (encoder >= 8 || !sdk_live_input_page()) return false;
+     const u32 row = row_for(encoder % 4);
+     const auto& controls = *shift_controls();
+@@ -100,6 +326,9 @@ const char* sdk_live_input_caption(opxy::u32 encoder, bool label) {
+     const auto* controls = shift_controls();
+     if (!controls || row >= live_input::row_count || !controls->rows[row].count) return nullptr;
+     const auto& spec = controls->rows[row];
++    if (!label) {
++        if (const char* shown = opxy::live_input::sdk_live_input_choice_caption(row, selected)) return shown;
++    }
+     return label ? spec.label : spec.labels[selected[row]];
+ }
+ 
+@@ -108,14 +337,66 @@ opxy::u32 sdk_live_input_option_bits() {
+     return controls ? option_bits(*controls, selected, automatic_scale) : 0;
+ }
+ 
+-void sdk_live_input_publish() {
+-    if (extra_page && !sdk_live_input_page()) extra_page = false;
+-    if (!shift_controls()) return;
++namespace {
++void republish() {
++    const auto* controls = shift_controls();
++    if (!controls) return;
+     automatic_scale = brain_scale();
+-    const u32 options = sdk_live_input_option_bits();
++    if (extra_shown && !extra_visible()) extra_shown = 0;
++    u32 options = sdk_live_input_option_bits();
++    if (extra_holding && now() - extra_sent_at >= extra_hold_us) extra_holding = false;
++    if (!extra_holding && extra_pending) {
++        u32 index = 0;
++        while (!(extra_pending & (1u << index))) ++index;
++        extra_pending &= ~(1u << index);
++        extra_word = index == live_input::extra_count + 1
++            ? toggle_bits(*controls, toggled, automatic_scale)
++            : index == live_input::extra_count
++            ? bypass_bits(*controls, bypassed, automatic_scale)
++            : extra_bits(*controls, index, extra_selected[index], automatic_scale);
++        extra_sent_at = now();
++        extra_holding = true;
++    }
++    if (extra_holding) options = extra_word;
+     const u32 address = gui_parameters + 0x4080 + (track * words + slot) * 4;
+     const u32 previous = word(address);
+     const u32 value = (monitoring(previous) ? previous & ~option_mask : tag) | options;
+     if (previous != value)
+         stock<void(u32, u32, u32, i32)>(0x8d5acea8)(gui_parameters, track, slot, static_cast<i32>(value));
+ }
++}
++
++void sdk_live_input_publish() {
++    if (extra_page && !sdk_live_input_page()) extra_page = false;
++    republish();
++}
++
++// Every GUI tick: stock resets live values (when the sequencer starts, for one)
++// and nothing else republishes the choices until a control turns, so put them
++// back whenever the live word has lost them.
++void sdk_live_input_tick() {
++    if (word(project_loading)) {
++        source_load_seen = true;
++        return;
++    }
++    guard_source();
++    const bool held = shift_held();
++    if (!on_m1_tab()) latched = false;
++    if (held && !shift_was_held) {
++        shift_down = now();
++        shift_used = false;
++    } else if (!held && shift_was_held && !shift_used && on_m1_tab() &&
++               now() - shift_down <= shift_tap_us && shift_controls()) {
++        if (!latched) {
++            latched = true;
++            extra_page = false;
++        } else if (!extra_page && has_extra(*shift_controls())) {
++            extra_page = true;
++        } else {
++            latched = extra_page = false;
++        }
++    }
++    shift_was_held = held;
++    if (extra_page && !sdk_live_input_page()) extra_page = false;
++    republish();
++}
+diff --git a/sdk/platform/opxy-1.2.1/live_input_stock.cpp b/sdk/platform/opxy-1.2.1/live_input_stock.cpp
+index 0524ff8e..68550de1 100644
+--- a/sdk/platform/opxy-1.2.1/live_input_stock.cpp
++++ b/sdk/platform/opxy-1.2.1/live_input_stock.cpp
+@@ -1,9 +1,11 @@
+ #include "stock.hpp"
+ #include "live_input_transport.hpp"
++#include <opxy/audio.hpp>
+ 
+ extern "C" {
+ void sdk_live_input_reset() __asm__("sdk_live_input_reset");
+ const opxy::live_input::Controls* sdk_live_input_controls() __asm__("sdk_live_input_controls");
++const opxy::live_input::Extras* sdk_live_input_extras() __asm__("sdk_live_input_extras");
+ void sdk_live_input_prepare(const opxy::live_input::Parameters&) __asm__("sdk_live_input_prepare");
+ void sdk_live_input_process(opxy::i32*) __asm__("sdk_live_input_process");
+ void sdk_live_input_rendered(opxy::u32) __asm__("sdk_live_input_rendered");
+@@ -16,6 +18,37 @@ constexpr opxy::u32 line = 2, inactive = 5;
+ opxy::u32 previous = inactive;
+ bool rendered;
+ opxy::u32 settings;
++opxy::u32 decoded_settings;
++bool decoded;
++opxy::live_input::Parameters cached_parameters;
++opxy::u32 extra_values[opxy::live_input::extra_count];
++const opxy::live_input::Extras* extras_ready_for;
++bool extras_ready, extras_changed;
++// Total bypass: the processor is skipped. Entering or leaving it crossfades
++// over one block (64 frames, 1.45 ms) between the processed and the dry signal.
++bool audio_bypassed;
++bool audio_toggled; // The encoder 3 toggle is off (Parameters::toggled).
++opxy::i32 dry_block[2 * opxy::block_frames];
++
++void crossfade(opxy::i32* audio, bool to_dry) {
++    for (opxy::u32 frame = 0; frame < opxy::block_frames; ++frame) {
++        const opxy::i64 weight = frame + 1; // of 64, toward the new signal
++        for (opxy::u32 c = 0; c < 2; ++c) {
++            const opxy::u32 i = 2 * frame + c;
++            const opxy::i64 wet = audio[i], dry = dry_block[i];
++            const opxy::i64 from = to_dry ? wet : dry, to = to_dry ? dry : wet;
++            audio[i] = static_cast<opxy::i32>(from + (((to - from) * weight) >> 6));
++        }
++    }
++}
++
++void initial_extras(const opxy::live_input::Extras* extras) {
++    for (opxy::u32 i = 0; i < opxy::live_input::extra_count; ++i)
++        extra_values[i] = extras
++            ? extras->pages[i / opxy::live_input::extra_rows].rows[i % opxy::live_input::extra_rows].initial : 0;
++    extras_ready_for = extras;
++    extras_ready = extras_changed = true;
++}
+ }
+ 
+ void sdk_live_input_rendered(opxy::u32 source_word) {
+@@ -27,13 +60,53 @@ void sdk_live_input_rendered(opxy::u32 source_word) {
+     previous = source;
+     rendered = true;
+     const opxy::u32 token = opxy::platform::word(0x84eab39c + (track * words + slot) * 4);
+-    if (tagged(token)) settings = token;
+     const auto* controls = sdk_live_input_controls();
+-    if (controls) sdk_live_input_prepare(parameters(*controls, settings));
+-    sdk_live_input_process(opxy::platform::at<opxy::i32>(0x11903600));
++    // Stock resets live values now and then (when the sequencer starts, for
++    // one). A word without a published packet keeps the current choices.
++    const auto* extras = controls ? sdk_live_input_extras() : nullptr;
++    if (controls && (!extras_ready || extras != extras_ready_for)) initial_extras(extras);
++    opxy::u32 index, choice;
++    const int bypass = controls && tagged(token) ? bypass_setting(*controls, token) : -1;
++    const int toggle = controls && tagged(token) ? toggle_setting(*controls, token) : -1;
++    bool fade = false;
++    if (toggle >= 0) {
++        audio_toggled = toggle != 0; // The choices packet stays as it was.
++    } else if (bypass >= 0) {
++        // The choices packet stays as it was.
++        if ((bypass != 0) != audio_bypassed) {
++            audio_bypassed = bypass != 0;
++            fade = true;
++            if (!audio_bypassed) sdk_live_input_reset(); // Start clean, as on a new source.
++        }
++    } else if (controls && tagged(token) && extra_setting(*controls, extras, token, index, choice)) {
++        // A detail setting from the M2 page: the choices packet stays as it was.
++        if (extra_values[index] != choice) { extra_values[index] = choice; extras_changed = true; }
++    } else if (tagged(token) && (!controls || options_present(*controls, token))) {
++        settings = token;
++    }
++    if (controls) {
++        if (!decoded || decoded_settings != settings || extras_changed) {
++            cached_parameters = parameters(*controls, settings);
++            for (opxy::u32 i = 0; i < opxy::live_input::extra_count; ++i) cached_parameters.extras[i] = extra_values[i];
++            decoded_settings = settings;
++            decoded = true;
++            extras_changed = false;
++        }
++    }
++    opxy::i32* audio = opxy::platform::at<opxy::i32>(0x11903600);
++    if (audio_bypassed && !fade) return;
++    if (fade) for (opxy::u32 i = 0; i < 2 * opxy::block_frames; ++i) dry_block[i] = audio[i];
++    cached_parameters.toggled = audio_toggled;
++    if (controls) sdk_live_input_prepare(cached_parameters);
++    sdk_live_input_process(audio);
++    if (fade) crossfade(audio, audio_bypassed);
+ }
+ 
+ void sdk_live_input_finish() {
+     if (!rendered) previous = inactive;
+     rendered = false;
+ }
++
++opxy::Transport opxy::live_input::transport() {
++    return opxy::platform::audio_transport();
++}
+diff --git a/sdk/platform/opxy-1.2.1/live_input_transport.hpp b/sdk/platform/opxy-1.2.1/live_input_transport.hpp
+index c4d7b954..f355ab6c 100644
+--- a/sdk/platform/opxy-1.2.1/live_input_transport.hpp
++++ b/sdk/platform/opxy-1.2.1/live_input_transport.hpp
+@@ -10,6 +10,21 @@ constexpr u32 track = 12, words = 58, slot = 57;
+ constexpr u32 tag = 0x40000000u, option_mask = 0x1fffffc0u;
+ inline u32 option_bits(const live_input::Controls& controls, const u32* choices, u32 scale) {
+     u32 result = scale << 24;
++    if (live_input::packed_width(controls) > live_input::choice_bits) {
++        // Pack choices that fit together even though their separately rounded
++        // widths exceed the packet. The code is stored plus one: stock resets live
++        // values (when the sequencer starts, for one), and a word without a
++        // published packet must not read as all defaults (options_present).
++        u32 code = 0, place = 1;
++        for (u32 row = 0; row < live_input::row_count; ++row) {
++            const auto& spec = controls.rows[row];
++            if (!spec.count) continue;
++            const u32 digit = choices[row] + spec.count - spec.initial;
++            code += (digit >= spec.count ? digit - spec.count : digit) * place;
++            place *= spec.count;
++        }
++        return result | ((code + 1) << 6);
++    }
+     u32 shift = 6;
+     for (u32 row = 0; row < live_input::row_count; ++row) {
+         const auto& spec = controls.rows[row];
+@@ -25,9 +40,39 @@ inline u32 brain(u32 value) {
+     const u32 intervals = scale > 12 ? 0xb35u : 0xab5u;
+     return ((intervals << base) | (intervals >> (12 - base))) & 0xfffu;
+ }
++// Whether a tagged word carries a published packet. A compact packet that is
++// empty or out of range is a reset or foreign value: the audio side keeps the
++// choices it has rather than falling back to defaults.
++inline bool options_present(const live_input::Controls& controls, u32 value) {
++    if (live_input::packed_width(controls) <= live_input::choice_bits) return true;
++    u32 code = (value >> 6) & ((1u << live_input::choice_bits) - 1);
++    if (!code--) return false;
++    for (u32 row = 0; row < live_input::row_count; ++row)
++        if (controls.rows[row].count) code /= controls.rows[row].count;
++    return code == 0;
++}
+ inline live_input::Parameters parameters(const live_input::Controls& controls, u32 value) {
+     live_input::Parameters result = {};
+     result.brain = brain(value);
++    if (live_input::packed_width(controls) > live_input::choice_bits) {
++        u32 code = (value >> 6) & ((1u << live_input::choice_bits) - 1);
++        // An empty packet (nothing published yet) means all defaults.
++        if (code) --code;
++        for (u32 row = 0; row < live_input::row_count; ++row) {
++            const auto& spec = controls.rows[row];
++            if (!spec.count) continue;
++            const u32 quotient = code / spec.count;
++            const u32 digit = code - quotient * spec.count;
++            const u32 choice = digit + spec.initial;
++            result.choices[row] = choice >= spec.count ? choice - spec.count : choice;
++            code = quotient;
++        }
++        if (code) {
++            for (u32 row = 0; row < live_input::row_count; ++row)
++                result.choices[row] = controls.rows[row].initial;
++        }
++        return result;
++    }
+     u32 shift = 6;
+     for (u32 row = 0; row < live_input::row_count; ++row) {
+         const auto& spec = controls.rows[row];
+@@ -38,6 +83,43 @@ inline live_input::Parameters parameters(const live_input::Controls& controls, u
+     }
+     return result;
+ }
++// An extra-setting word: its index and choice, or false for anything else.
++inline bool extra_setting(const live_input::Controls& controls, const live_input::Extras* extras,
++                          u32 value, u32& index, u32& choice) {
++    if (!extras) return false;
++    const u32 field = (value >> 6) & ((1u << live_input::choice_bits) - 1);
++    const u32 base = live_input::extra_base(controls);
++    if (field < base) return false;
++    const u32 offset = field - base;
++    index = offset / live_input::max_choices;
++    choice = offset % live_input::max_choices;
++    if (index >= live_input::extra_count) return false;
++    const auto& row = extras->pages[index / live_input::extra_rows].rows[index % live_input::extra_rows];
++    return choice < row.count;
++}
++inline u32 extra_bits(const live_input::Controls& controls, u32 index, u32 choice, u32 scale) {
++    return scale << 24 | (live_input::extra_base(controls) + index * live_input::max_choices + choice) << 6;
++}
++// A bypass word: 1 bypassed, 0 active; -1 for anything else.
++inline int bypass_setting(const live_input::Controls& controls, u32 value) {
++    if (!live_input::bypass_available(controls)) return -1;
++    const u32 field = (value >> 6) & ((1u << live_input::choice_bits) - 1);
++    const u32 at = live_input::extra_base(controls) + live_input::bypass_offset;
++    return field == at ? 0 : field == at + 1 ? 1 : -1;
++}
++// An encoder 3 toggle word: 1 off (toggled), 0 on; -1 for anything else.
++inline int toggle_setting(const live_input::Controls& controls, u32 value) {
++    if (!live_input::bypass_available(controls)) return -1;
++    const u32 field = (value >> 6) & ((1u << live_input::choice_bits) - 1);
++    const u32 at = live_input::extra_base(controls) + live_input::bypass_offset + 2;
++    return field == at ? 0 : field == at + 1 ? 1 : -1;
++}
++inline u32 toggle_bits(const live_input::Controls& controls, bool off, u32 scale) {
++    return scale << 24 | (live_input::extra_base(controls) + live_input::bypass_offset + 2 + (off ? 1u : 0u)) << 6;
++}
++inline u32 bypass_bits(const live_input::Controls& controls, bool on, u32 scale) {
++    return scale << 24 | (live_input::extra_base(controls) + live_input::bypass_offset + (on ? 1u : 0u)) << 6;
++}
+ constexpr bool monitoring(u32 value) {
+     return (value & input_monitor::mask) == input_monitor::mark ||
+            (value & input_monitor::mask) == input_monitor::released;
+diff --git a/sdk/platform/opxy-1.2.1/track_control.cpp b/sdk/platform/opxy-1.2.1/track_control.cpp
+index 12c29d48..e0458dd4 100644
+--- a/sdk/platform/opxy-1.2.1/track_control.cpp
++++ b/sdk/platform/opxy-1.2.1/track_control.cpp
+@@ -427,6 +427,10 @@ extern "C" void sdk_gui_tick() {
+     stock<void()>(0x8d580074)();
+     ++gui_ticks;
+     sdk_synth_pages();
++    // External Audio's live-input choices survive stock's live resets, and its
++    // input source survives project loads (live_input_menu.cpp, which returns
++    // at once while a project loads).
++    sdk_live_input_tick();
+     if (!sdk_control_machine_count && !applied_count) return;
+     // The turn hooks (synth_controls.cpp) reach this service through a pointer,
+     // set here so it is set only where the service is linked.
+diff --git a/sdk/platform/opxy-1.2.1/track_control.hpp b/sdk/platform/opxy-1.2.1/track_control.hpp
+index 95714915..a2492c3f 100644
+--- a/sdk/platform/opxy-1.2.1/track_control.hpp
++++ b/sdk/platform/opxy-1.2.1/track_control.hpp
+@@ -59,6 +59,7 @@ extern "C" {
+ extern const opxy::platform::ControlMachine* sdk_control_machines __asm__("sdk_control_machines");
+ extern opxy::u32 sdk_control_machine_count __asm__("sdk_control_machine_count");
+ void sdk_gui_tick() __asm__("sdk_gui_tick");
++void sdk_live_input_tick() __asm__("sdk_live_input_tick");
+ // A project replacement invalidates transient edits/overlays without touching stock's buffers.
+ void sdk_control_forget() __asm__("sdk_control_forget");
+ extern opxy::platform::AuxService sdk_aux __asm__("sdk_aux");
+diff --git a/tests/fixtures/aux_tracks.cpp b/tests/fixtures/aux_tracks.cpp
+index 31324d3a..0e821038 100644
+--- a/tests/fixtures/aux_tracks.cpp
++++ b/tests/fixtures/aux_tracks.cpp
+@@ -43,6 +43,7 @@ AuxService sdk_aux;
+ u32 (*sdk_aux_engine)(u32);
+ bool (*sdk_aux_owns_page)(u32);
+ void sdk_synth_queue_page_key(u32 track, u32 key) { host_key_track = track; host_key = key; }
++u32 sdk_live_input_aux_key(u32) { return 0; }
+ u32 sdk_effect_turn(u32 project, u32 track, u32 index, u32 event) {
+     require(project == kProject, "Wrong editor project");
+     ++host_turns; host_turn_track = track; host_turn_index = index; host_turn_event = event;
+diff --git a/tests/fixtures/input_monitor_ui.cpp b/tests/fixtures/input_monitor_ui.cpp
+index 34b45360..67382ec8 100644
+--- a/tests/fixtures/input_monitor_ui.cpp
++++ b/tests/fixtures/input_monitor_ui.cpp
+@@ -5,7 +5,7 @@
+ using namespace opxy::platform::input_monitor_popup;
+ namespace {
+ bool held, ready, extra_available;
+-u32 tuning;
++u32 tuning, detail;
+ u32 choice, constructs, loads, binds, resets, frames, draws;
+ Node value_nodes[4], row_nodes[4], icon_nodes[4];
+ char captions[4][32];
+@@ -39,7 +39,8 @@ bool sparse = false;
+ void draw(Popup* p,u32 flags) {
+     require(p->svg==reinterpret_cast<void*>(1) && !flags,"restore the document before drawing");++draws;
+     require(p->rows[0]->visible,"first stock container remains visible");
+-    for(u32 i=0;i<4;++i){require(!p->icons[i]->visible,"hide send-specific icons");if(i)require(p->rows[i]->visible==(tuning != 0 && !(tuning == 2 && sparse && i == 2)),"tuning rows follow the installed controls");}
++    for(u32 i=0;i<4;++i){require(!p->icons[i]->visible,"hide send-specific icons");if(detail)require(p->rows[i]->visible==(i != 3),"detail rows follow the declared page");
++        else if(i)require(p->rows[i]->visible==(tuning != 0 && !(tuning == 2 && sparse && i == 2)),"tuning rows follow the installed controls");}
+ }
+ }
+ bool sdk_input_monitor_shift_visible() { return held; }
+@@ -57,6 +58,15 @@ const char* sdk_live_input_caption(u32 row, bool label) {
+     return label ? labels[row] : values[row];
+ }
+ u32 sdk_input_monitor_choice() { return choice; }
++u32 sdk_live_input_extra_page() { return detail; }
++const char* sdk_live_input_extra_caption(u32 row, bool label) {
++    const char* labels[] = {"knee", "makeup", "mix", nullptr};
++    const char* values[] = {"6 dB", "auto", "100%", nullptr};
++    return detail ? (label ? labels[row] : values[row]) : nullptr;
++}
++const char* sdk_live_input_extra_hint(u32 row) { return detail && row == 2 ? "m2: close" : nullptr; }
++const char* flash_text;
++const char* sdk_live_input_flash() { return flash_text; }
+ namespace opxy { namespace platform {
+ Address host_stock_address(Address a) {
+     switch(a){
+@@ -104,6 +114,18 @@ int main() {
+     sparse=true;tuning=2;sdk_input_monitor_frame(63,63);
+     require(!row_nodes[2].visible && captions[2][0] == 0,
+             "a sparse page hides the undeclared row and clears its old caption");
++    // The M2 detail page shows without Shift, on all four rows, with its hint on its last row.
++    held=false;sparse=false;tuning=0;detail=4;const u32 before_detail=draws;
++    sdk_input_monitor_frame(63,63);require(draws==before_detail,"the detail page is not drawn over the M1 tab");
++    sdk_input_monitor_frame(0,66);sdk_input_monitor_frame(66,66);require(draws==before_detail+1,"the detail page draws over the M2 tab");
++    require(std::strcmp(captions[0],"knee   6 dB")==0 && std::strcmp(captions[1],"makeup   auto")==0 &&
++            std::strcmp(captions[2],"mix   100%   m2: close")==0 && captions[3][0]==0 &&
++            value_nodes[2].matrix[0]==717,"detail page captions");
++    detail=0;const u32 shown=draws;sdk_input_monitor_frame(66,66);require(draws==shown,"closing the detail page hides it");
++    // A bypass click shows one centered row on the M1 tab for a moment, without Shift.
++    flash_text="Bypassed";sdk_input_monitor_frame(0,63);sdk_input_monitor_frame(63,63);
++    require(draws==shown+1 && std::strcmp(captions[0],"aut0tun3   Bypassed")==0,"bypass announcement");
++    flash_text=nullptr;sdk_input_monitor_frame(63,63);require(draws==shown+1,"the announcement ends");
+     require(motion_q10(0x41c00000u)==24*1024 && motion_q10(0xc1c00000u)==-24*1024,"native slide endpoints");
+     require(!motion_q10(0x7fc00000u) && !motion_q10(1),"invalid or subpixel motion is bounded");
+     return 0;
+diff --git a/tests/fixtures/live_input.cpp b/tests/fixtures/live_input.cpp
+index 6586b248..3d626ab7 100644
+--- a/tests/fixtures/live_input.cpp
++++ b/tests/fixtures/live_input.cpp
+@@ -2,6 +2,11 @@
+ #include <live_input_stock.cpp>
+ #include <aux_menu.cpp>
+ #include <cstring>
++const char* opxy::live_input::sdk_live_input_choice_caption(opxy::u32, const opxy::u32*) { return nullptr; }
++
++// The audio clock's cached tempo (stock_audio_tempo, stock.hpp), for
++// opxy::live_input::transport(): 120 BPM.
++extern "C" const volatile opxy::u32 stock_audio_tempo[2] __asm__("stock_audio_tempo") = {0x42f00000u, 0};
+ 
+ #define CHECK(value) do { if (!(value)) return __LINE__; } while (false)
+ namespace {
+@@ -11,12 +16,26 @@ u8 selected_track_byte, manual_flags[9], resolved_flags[9];
+ u32 page, shift, project_state[2] = {1, 0};
+ u32 manual_scale[3] = {0, 0, 0}, resolved_scale[3] = {2, 0, 1};
+ u32 gui_word, audio_word, writes, reset_count, process_count, audio_values[4];
+-bool extra_installed;
++bool extra_installed, compact_installed, details_installed;
++__UINT64_TYPE__ now_us;
++void clock(__UINT64_TYPE__* time) { *time = now_us; }
+ u32 tilt_menu_count, tilt_turn_count;
+ live_input::Parameters audio_parameters;
+ i32 input_block[128];
+ bool bad;
+ u32 held() { return shift; }
++// External Audio's input source: the live word, the stored one (track data
++// + 0x3864) and stock's set, which writes the live word.
++i32 source_live = 0x40000000; // Line in.
++i32 source_stored = 0x40000000;
++u32 source_sets;
++constexpr u32 fake_track_data = 0x90000000; // mapped below: + 0x3864 is the stored source
++u32 track_object(u32 track) { bad |= track != 12; return fake_track_data; }
++void source_set(u32 parameters, u32 track, u32 index, i32 value) {
++    bad |= parameters != 0x86bd027c || track != 12 || index != 0;
++    source_live = value;
++    ++source_sets;
++}
+ 
+ void publish(u32 parameters, u32 track, u32 index, i32 value) {
+     bad |= parameters != 0x86bd027c || track != 12 || index != 57;
+@@ -43,6 +62,11 @@ opxy::platform::Address opxy::platform::host_stock_address(Address address) {
+     case 0x86bd027c + 0x4080 + (12 * 58 + 57) * 4: return reinterpret_cast<Address>(&gui_word);
+     case 0x84eab39c + (12 * 58 + 57) * 4: return reinterpret_cast<Address>(&audio_word);
+     case 0x8d5acea8: return reinterpret_cast<Address>(&publish);
++    case 0x86bd027c + 0x4080 + (12 * 58) * 4: return reinterpret_cast<Address>(&source_live);
++    case 0x8d587708: return reinterpret_cast<Address>(&track_object);
++    case 0x8d5acf28: return reinterpret_cast<Address>(&source_set);
++    case fake_track_data + 0x3864: return reinterpret_cast<Address>(&source_stored);
++    case 0x8d5be3a0: return reinterpret_cast<Address>(&clock);
+     case 0x11903600: return reinterpret_cast<Address>(input_block);
+     default: bad = true; return 0;
+     }
+@@ -66,8 +90,35 @@ const opxy::live_input::Controls* sdk_live_input_controls() {
+         },
+         "m1 > quick", "m1 > vocal fx",
+     };
++    // aut0tun3's rows: 12 * 3 * 13 * 4 * 3 * 4 * 11 codes, 20 bits as separate fields.
++    static constexpr const char* names[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"};
++    static constexpr live_input::Controls compact = {
++        {{"root", names, 12, 0}, {"scale", names, 3, 0}, {"mode", names, 13, 1},
++         {"strength", names, 4, 3}, {"octave", names, 3, 1}, {"hold", names, 4, 1}, {"drive", names, 11, 0}},
++        "m1 > tune", "m1 > more",
++    };
++    static_assert(live_input::valid_controls(compact), "aut0tun3's rows fit a compact packet");
++    if (details_installed || compact_installed) return &compact;
+     return extra_installed ? &both : &first;
+ }
++const opxy::live_input::Extras* sdk_live_input_extras() {
++    static constexpr const char* names[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"};
++    static constexpr live_input::Controls compact = {
++        {{"root", names, 12, 0}, {"scale", names, 3, 0}, {"mode", names, 13, 1},
++         {"strength", names, 4, 3}, {"octave", names, 3, 1}, {"hold", names, 4, 1}, {"drive", names, 11, 0}},
++        "m1 > tune", "m1 > more",
++    };
++    // M2 detail pages for the same rows; the second and last have a blank last row.
++    static constexpr live_input::Extras details = {{
++        {{{"gate", names, 10, 2}, {"range", names, 5, 1}, {"hold", names, 5, 2}, {"release", names, 5, 2}}},
++        {{{"attack", names, 3, 0}, {"key", names, 4, 2}, {"voice", names, 2, 1}, {}}},
++        {{{"comp", names, 9, 5}, {"ratio", names, 6, 2}, {"c attack", names, 5, 2}, {"c release", names, 5, 2}}},
++        {{{"knee", names, 3, 1}, {"makeup", names, 6, 0}, {"mix", names, 3, 0}, {}}},
++    }, "m2 > more", "m2 > close", "low cut", "full bass"};
++    static_assert(live_input::valid_extras(compact, details), "M2 pages fit the compact packet's spare codes");
++    static_assert(live_input::extra_base(compact) == 247105, "aut0tun3's packet leaves codes from 247105");
++    return details_installed ? &details : nullptr;
++}
+ bool tilt_menu_available = true;
+ u32 aux_menu_count;
+ bool sdk_input_monitor_menu() {
+@@ -83,9 +134,11 @@ bool sdk_input_monitor_turn(u32 encoder, const i32*) {
+ void sdk_aux_machine_menu() { ++aux_menu_count; }
+ u32 sdk_aux_machine_turn(u32, u32, u32) { return 0; }
+ void sdk_live_input_reset() { ++reset_count; }
++bool silence;
+ void sdk_live_input_process(opxy::i32* buffer) {
+     bad |= buffer != input_block;
+     ++process_count;
++    if (silence) for (u32 i = 0; i < 128; ++i) buffer[i] = 0;
+ }
+ void sdk_live_input_prepare(const live_input::Parameters& values) {
+     for (u32 i = 0; i < 3; ++i) audio_values[i] = values.choices[i];
+@@ -177,4 +230,293 @@ int main() {
+     const auto roundtrip = parameters(controls, packed);
+     for (u32 row = 0; row < live_input::row_count; ++row) CHECK(roundtrip.choices[row] == choices[row]);
+     CHECK((packed & ~option_mask) == 0 && roundtrip.brain == 0xd9au);
++
++    // The GUI tick puts the choices back after stock resets the live word.
++    gui_word = 0;
++    u32 before = writes;
++    sdk_live_input_tick();
++    CHECK(writes == before + 1 && (gui_word & ~option_mask) == tag &&
++          gui_word == (tag | sdk_live_input_option_bits()));
++    sdk_live_input_tick();
++    CHECK(writes == before + 1);
++    gui_word = input_monitor::mark | 1u;
++    sdk_live_input_tick();
++    CHECK(writes == before + 2 && gui_word == (input_monitor::mark | 1u | sdk_live_input_option_bits()));
++
++    // A compact packet stores its code plus one: a reset word keeps the choices.
++    compact_installed = true;
++    const auto& lc = *sdk_live_input_controls();
++    CHECK(live_input::packed_width(lc) > live_input::choice_bits);
++    const u32 lc_choices[] = {0, 2, 7, 3, 2, 1, 0};
++    const u32 lc_word = tag | option_bits(lc, lc_choices, 0);
++    const u32 lc_initial[] = {0, 0, 1, 3, 1, 1, 0};
++    const u32 lc_defaults = tag | option_bits(lc, lc_initial, 0);
++    CHECK(options_present(lc, lc_word) && options_present(lc, lc_defaults) && lc_defaults != tag);
++    CHECK(!options_present(lc, tag) && !options_present(lc, input_monitor::mark | 1u) &&
++          !options_present(lc, input_monitor::released) && !options_present(lc, tag | option_mask));
++    const auto lc_back = parameters(lc, lc_word);
++    const auto lc_empty = parameters(lc, tag);
++    for (u32 row = 0; row < live_input::row_count; ++row)
++        CHECK(lc_back.choices[row] == lc_choices[row] && lc_empty.choices[row] == lc_initial[row] &&
++              parameters(lc, lc_defaults).choices[row] == lc_initial[row]);
++    const u32 lc_last[] = {11, 2, 12, 3, 2, 3, 10};
++    const auto lc_top = parameters(lc, tag | option_bits(lc, lc_last, 0));
++    for (u32 row = 0; row < live_input::row_count; ++row) CHECK(lc_top.choices[row] == lc_last[row]);
++    sdk_live_input_finish();
++    audio_word = input_monitor::mark | 1u | option_bits(lc, lc_choices, 0);
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.choices[2] == 7 && audio_parameters.choices[4] == 2);
++    const u32 resets[] = {tag, input_monitor::mark | 1u, input_monitor::released, tag | option_mask};
++    for (const u32 reset : resets) {
++        audio_word = reset;
++        sdk_live_input_rendered(0);
++        CHECK(audio_parameters.choices[1] == 2 && audio_parameters.choices[2] == 7 &&
++              audio_parameters.choices[3] == 3 && audio_parameters.choices[4] == 2);
++    }
++    audio_word = tag | option_bits(lc, lc_initial, 0);
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.choices[2] == 1 && audio_parameters.choices[4] == 1 && !bad);
++
++    // M2 detail pages: a double press of M2 on External Audio's M2 tab.
++    details_installed = true;
++    shift = 0;
++    selected_track_byte = 12;
++    page = 1;
++    const auto& dc = *sdk_live_input_controls();
++    // The audio side starts at the declared choices.
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.extras[0] == 2 && audio_parameters.extras[8] == 5 && audio_parameters.extras[13] == 0);
++    now_us = 1000000;
++    CHECK(sdk_live_input_aux_key(7) == 0 && sdk_live_input_extra_page() == 0);
++    now_us += 500000;   // Too slow: a new first press.
++    CHECK(sdk_live_input_aux_key(7) == 0 && sdk_live_input_extra_page() == 0);
++    now_us += 200000;
++    CHECK(sdk_live_input_aux_key(7) == 0 && sdk_live_input_extra_page() == 1);
++    CHECK(!std::strcmp(sdk_live_input_extra_caption(0, true), "gate") &&
++          !std::strcmp(sdk_live_input_extra_caption(0, false), "c") &&
++          !sdk_live_input_extra_hint(0) && !std::strcmp(sdk_live_input_extra_hint(3), "m2 > more"));
++    // Encoder 1 raises the gate threshold: one detail word, then the packet returns.
++    sdk_live_input_tick();
++    const u32 packet = gui_word;
++    CHECK(options_present(dc, packet));
++    CHECK(sdk_live_input_turn(0, &up));
++    u32 index = 99, choice = 99;
++    const auto* dx = sdk_live_input_extras();
++    CHECK(extra_setting(dc, dx, gui_word, index, choice) && index == 0 && choice == 3 &&
++          (gui_word & ~option_mask) == (packet & ~option_mask) && brain(gui_word) == brain(packet));
++    CHECK(!options_present(dc, gui_word));
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.extras[0] == 3 && audio_parameters.choices[2] == 1 && audio_parameters.choices[4] == 1);
++    const u32 detail_word = gui_word;
++    now_us += 10000;
++    sdk_live_input_tick();
++    CHECK(gui_word == detail_word);
++    now_us += 25000;
++    sdk_live_input_tick();
++    CHECK(gui_word == packet && options_present(dc, gui_word));
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.extras[0] == 3);
++    // Two quick edits on different rows are sent one after the other.
++    CHECK(sdk_live_input_turn(1, &up) && sdk_live_input_turn(2, &down));
++    CHECK(extra_setting(dc, dx, gui_word, index, choice) && index == 1 && choice == 2);
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    now_us += 31000;
++    sdk_live_input_tick();
++    CHECK(extra_setting(dc, dx, gui_word, index, choice) && index == 2 && choice == 1);
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.extras[1] == 2 && audio_parameters.extras[2] == 1 && audio_parameters.extras[0] == 3);
++    now_us += 31000;
++    sdk_live_input_tick();
++    CHECK(gui_word == packet);
++    // An edit at the end of a range sends nothing.
++    for (u32 i = 0; i < 6; ++i) { sdk_live_input_turn(1, &up); now_us += 31000; sdk_live_input_tick(); }
++    const u32 settled = writes;
++    sdk_live_input_turn(1, &up);
++    sdk_live_input_tick();
++    CHECK(writes == settled && gui_word == packet);
++    // Further M2 presses step through the pages, taking the key, then close.
++    CHECK(sdk_live_input_aux_key(7) == 1 && sdk_live_input_extra_page() == 2);
++    CHECK(!sdk_live_input_extra_caption(3, true) && !std::strcmp(sdk_live_input_extra_hint(2), "m2 > more"));
++    CHECK(sdk_live_input_turn(3, &up));  // The blank row takes the turn and does nothing.
++    CHECK(sdk_live_input_aux_key(7) == 1 && sdk_live_input_extra_page() == 3);
++    CHECK(sdk_live_input_aux_key(7) == 1 && sdk_live_input_extra_page() == 4);
++    CHECK(!std::strcmp(sdk_live_input_extra_hint(2), "m2 > close"));
++    CHECK(sdk_live_input_aux_key(7) == 1 && sdk_live_input_extra_page() == 0);
++    CHECK(!sdk_live_input_turn(0, &up));
++    // Another page key, another tab or another track closes it.
++    now_us += 1000000;
++    sdk_live_input_aux_key(7); now_us += 100000; sdk_live_input_aux_key(7);
++    CHECK(sdk_live_input_extra_page() == 1 && sdk_live_input_aux_key(8) == 0 && sdk_live_input_extra_page() == 0);
++    now_us += 1000000;
++    sdk_live_input_aux_key(7); now_us += 100000; sdk_live_input_aux_key(7);
++    page = 2;
++    CHECK(sdk_live_input_extra_page() == 0);
++    sdk_live_input_tick();
++    page = 1;
++    CHECK(sdk_live_input_extra_page() == 0);
++    // A reset live word leaves the detail settings as they were.
++    audio_word = 0;
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.extras[0] == 3 && audio_parameters.extras[1] == 2 && audio_parameters.extras[2] == 1 &&
++          audio_parameters.choices[2] == 1);
++    // Total bypass: encoder 4's click (key 13) on the M1 tab.
++    page = 0;
++    now_us += 1000000;
++    sdk_live_input_tick();
++    CHECK(gui_word == packet && !sdk_live_input_flash());
++    CHECK(sdk_live_input_aux_key(13) == 2 && !std::strcmp(sdk_live_input_flash(), "Bypassed"));
++    CHECK(bypass_setting(dc, gui_word) == 1 && !options_present(dc, gui_word) &&
++          (gui_word & ~option_mask) == (packet & ~option_mask));
++    // The audio side crossfades to dry over the block, then skips the processor.
++    silence = true;
++    for (u32 i = 0; i < 128; ++i) input_block[i] = 64000 * static_cast<i32>(i / 2 + 1);
++    audio_word = gui_word;
++    u32 processed = process_count;
++    sdk_live_input_rendered(0);
++    CHECK(process_count == processed + 1 && input_block[0] == 1000 && input_block[1] == 1000 &&
++          input_block[126] == 64000 * 64 && input_block[127] == 64000 * 64);
++    for (u32 i = 0; i < 128; ++i) input_block[i] = 7;
++    sdk_live_input_rendered(0);
++    CHECK(process_count == processed + 1 && input_block[0] == 7 && input_block[127] == 7);
++    // A reset live word or a choices packet leaves it bypassed.
++    audio_word = 0;
++    sdk_live_input_rendered(0);
++    audio_word = packet;
++    sdk_live_input_rendered(0);
++    CHECK(process_count == processed + 1);
++    // The overlays say so in their hint row.
++    shift = 1;
++    CHECK(!std::strcmp(sdk_live_input_page_hint(), "Bypassed"));
++    shift = 0;
++    now_us += 31000;
++    sdk_live_input_tick();
++    CHECK(gui_word == packet);
++    now_us += 1200000;
++    CHECK(!sdk_live_input_flash());
++    // A second click: back to active, from a reset processor, fading in.
++    const u32 resets_before = reset_count;
++    CHECK(sdk_live_input_aux_key(13) == 2 && !std::strcmp(sdk_live_input_flash(), "Active"));
++    CHECK(bypass_setting(dc, gui_word) == 0);
++    for (u32 i = 0; i < 128; ++i) input_block[i] = 64000 * 64;
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    CHECK(reset_count == resets_before + 1 && process_count == processed + 2 &&
++          input_block[0] == 64000 * 63 && input_block[127] == 0);
++    sdk_live_input_rendered(0);
++    CHECK(process_count == processed + 3);
++    silence = false;
++    // Encoder 3's click flips the extension's toggle (on by default) the same way.
++    now_us += 1300000;
++    sdk_live_input_tick();
++    CHECK(audio_parameters.toggled == 0);
++    CHECK(sdk_live_input_aux_key(12) == 2 && !std::strcmp(sdk_live_input_flash(), "full bass"));
++    CHECK(toggle_setting(dc, gui_word) == 1 && bypass_setting(dc, gui_word) < 0 && !options_present(dc, gui_word));
++    audio_word = gui_word;
++    processed = process_count;
++    sdk_live_input_rendered(0);
++    CHECK(process_count == processed + 1 && audio_parameters.toggled == 1);
++    audio_word = packet;                 // The choices packet keeps it off.
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.toggled == 1);
++    now_us += 31000;
++    sdk_live_input_tick();
++    CHECK(sdk_live_input_aux_key(12) == 2 && !std::strcmp(sdk_live_input_flash(), "low cut") &&
++          toggle_setting(dc, gui_word) == 0);
++    audio_word = gui_word;
++    sdk_live_input_rendered(0);
++    CHECK(audio_parameters.toggled == 0);
++    now_us += 31000;
++    sdk_live_input_tick();
++    // Other tabs keep stock's click unless the M2 page is open.
++    page = 2;
++    CHECK(sdk_live_input_aux_key(13) == 0 && sdk_live_input_aux_key(12) == 0);
++    page = 1;
++    CHECK(sdk_live_input_aux_key(13) == 0);
++    now_us += 1000000;
++    sdk_live_input_aux_key(7); now_us += 100000; sdk_live_input_aux_key(7);
++    CHECK(sdk_live_input_extra_page() == 1 && sdk_live_input_aux_key(13) == 2 &&
++          !std::strcmp(sdk_live_input_extra_hint(3), "Bypassed"));
++    CHECK(sdk_live_input_aux_key(13) == 2 && !std::strcmp(sdk_live_input_extra_hint(3), "m2 > more"));
++    // Off External Audio, M2 and the click belong to stock.
++    selected_track_byte = 3;
++    CHECK(sdk_live_input_aux_key(7) == 0 && sdk_live_input_aux_key(7) == 0 && sdk_live_input_extra_page() == 0 &&
++          sdk_live_input_aux_key(13) == 0 && !sdk_live_input_flash() && !bad);
++
++    // Shift latch on the M1 tab: a tap opens the Shift pages without holding it,
++    // a second tap shows page two, a third closes them.
++    selected_track_byte = 12;
++    page = 0;
++    shift = 0;
++    sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 0);
++    auto tap = [](u32 hold_us) {
++        shift = 1; sdk_live_input_tick(); now_us += hold_us; shift = 0; sdk_live_input_tick();
++    };
++    tap(100000);
++    CHECK(sdk_live_input_page() == 1);
++    now_us += 2000000;
++    sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 1 && sdk_live_input_turn(1, &up));  // Still open, still live.
++    tap(100000);
++    CHECK(sdk_live_input_page() == 2);
++    tap(100000);
++    CHECK(sdk_live_input_page() == 0);
++    // A long hold, or a turn while held, is Shift used as before: no latch.
++    tap(600000);
++    CHECK(sdk_live_input_page() == 0);
++    shift = 1; sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 1 && sdk_live_input_turn(1, &up));
++    shift = 0; sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 0);
++    // Another tab or track closes the latched pages.
++    tap(100000);
++    CHECK(sdk_live_input_page() == 1);
++    page = 1; sdk_live_input_tick(); page = 0; sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 0);
++    tap(100000);
++    selected_track_byte = 3; sdk_live_input_tick(); selected_track_byte = 12; sdk_live_input_tick();
++    CHECK(sdk_live_input_page() == 0 && !bad);
++
++    // Input source guard. A project load that leaves the internal mic puts back
++    // the source in use before (USB here), stored and live.
++    now_us += 2000000;
++    source_live = source_stored = 0x60000000; // USB, chosen long after power-on.
++    sdk_live_input_tick();
++    CHECK(source_sets == 0);
++    project_state[1] = 1;                     // Loading: nothing is touched.
++    source_live = source_stored = 0;
++    sdk_live_input_tick();
++    CHECK(source_sets == 0);
++    project_state[1] = 0;
++    sdk_live_input_tick();
++    CHECK(source_sets == 1 && source_live == 0x60000000 && source_stored == 0x60000000);
++    // Stock switching it again within 1.5 s is undone again; after that, a mic
++    // the user picks stays.
++    now_us += 500000;
++    source_live = 0;
++    sdk_live_input_tick();
++    CHECK(source_sets == 2 && source_live == 0x60000000);
++    now_us += 1100000;
++    sdk_live_input_tick();
++    source_live = source_stored = 0;
++    sdk_live_input_tick();
++    CHECK(source_sets == 2 && source_live == 0);
++    // A mic chosen before the load is kept through it.
++    project_state[1] = 1; sdk_live_input_tick(); project_state[1] = 0;
++    sdk_live_input_tick();
++    CHECK(source_sets == 2 && source_live == 0);
++    // A new project (another project object) counts as a load; line in stays line in.
++    now_us += 2000000;
++    source_live = source_stored = 0x40000000;
++    sdk_live_input_tick();
++    project_state[0] = 2;
++    sdk_live_input_tick();
++    CHECK(source_sets == 2 && source_live == 0x40000000);
++    project_state[0] = 1;
++    sdk_live_input_tick();
++    CHECK(!bad);
+ }
+diff --git a/tests/fixtures/track_control.cpp b/tests/fixtures/track_control.cpp
+index a40c7355..dc6ddc8e 100644
+--- a/tests/fixtures/track_control.cpp
++++ b/tests/fixtures/track_control.cpp
+@@ -211,6 +211,7 @@ void tick(u32 expected_writes, const char* message) {
+ 
+ // The hidden-pages check (synth_controls.cpp) runs once per GUI tick.
+ void sdk_synth_pages() { ++page_checks; }
++void sdk_live_input_tick() {}
+ u32 page_key;
+ void sdk_synth_queue_page_key(u32, u32 key) { page_key = key; }
+ u32 sdk_synth_page_key(u32 track) { return track == 2 ? page_key : 0; }
+diff --git a/tooling/adapters.py b/tooling/adapters.py
+index efd656e7..1e7d9ee7 100644
+--- a/tooling/adapters.py
++++ b/tooling/adapters.py
+@@ -1009,7 +1009,9 @@ def generate_screen_order(directory, *, input_overlay=False):
+     values = dict(RELOCATED, INPUT_FRAME_DECLARATION='', INPUT_FRAME_CALL='')
+     if input_overlay:
+         values['INPUT_FRAME_DECLARATION'] = 'void sdk_input_monitor_frame(opxy::u32, opxy::u32) __asm__("sdk_input_monitor_frame");\n'
+-        values['INPUT_FRAME_CALL'] = '    if (cursor->page == 0 || (cursor->page == 63 && selected == 63)) sdk_input_monitor_frame(cursor->page, selected);\n'
++        # External Audio's M1 tab is page 63; every aux track's M2 tab is page 66 (8c08f53c).
++        values['INPUT_FRAME_CALL'] = ('    if (cursor->page == 0 || (cursor->page == selected && (selected == 63 || selected == 66)))'
++                                      ' sdk_input_monitor_frame(cursor->page, selected);\n')
+     return expand('screen_order.cpp.in', values, Path(directory) / 'screen_order.cpp')
+ 
+ 
+diff --git a/tooling/extensions.py b/tooling/extensions.py
+index 41e97d33..fdb60161 100644
+--- a/tooling/extensions.py
++++ b/tooling/extensions.py
+@@ -226,6 +226,7 @@ class Extension:
+     settings: dict = field(default_factory=dict)  # capability -> chosen value (capability_settings())
+     live_input: bool = False
+     live_input_controls: bool = False
++    live_input_details: bool = False  # M2 detail pages (input_extras)
+     motion: bool = False
+ 
+     @property
+@@ -258,9 +259,11 @@ def extension_at(folder):
+             'master_processor, drumline_page, sample_studio, capabilities, settings, live_input and motion')
+     name = data['id']
+     input_spec = data.get('live_input')
+-    input_controls = isinstance(input_spec, dict) and input_spec == {'controls': True} and input_spec['controls'] is True
++    input_controls = isinstance(input_spec, dict) and input_spec.get('controls') is True and \
++        set(input_spec) <= {'controls', 'details'} and input_spec.get('details', False) in (True, False)
+     require('live_input' not in data or input_spec is True or input_controls,
+-            'live_input must be true or declare controls: true')
++            'live_input must be true or declare controls: true (and optionally details: true)')
++    input_details = input_controls and input_spec.get('details') is True
+     motion = data.get('motion') is True
+     require('motion' not in data or motion and linked, 'motion must be true and requires extension.cpp')
+     require(isinstance(name, str) and NAME.fullmatch(name) and name not in RESERVED, f'{root}: invalid extension id')
+@@ -350,7 +353,7 @@ def extension_at(folder):
+     return Extension(name, root, tuple(data['claims']), tuple(data['actions']),
+                      {k: data[k] for k in TEXT_LIMITS if k in data}, master_filter, drumline_page,
+                      sample_studio, tuple(declared), linked, dict(settings),
+-                     input_spec is True or input_controls, input_controls, motion)
++                     input_spec is True or input_controls, input_controls, input_details, motion)
+ 
+ 
+ def drumline_page_of(name, value):
+@@ -582,11 +585,21 @@ def generate_extension(folder, extension):
+                 out.write(f'extern "C" void {entry}({args}) __asm__("{entry}");\n'
+                           f'void {entry}({args}) {{ {namespace}::{callback}_input({values}); }}\n')
+             controls = f'&{namespace}::input_controls' if extension.live_input_controls else 'nullptr'
++            details = f'&{namespace}::input_extras' if extension.live_input_details else 'nullptr'
+             prepare = f'{namespace}::prepare_input(parameters);' if extension.live_input_controls else ''
+             out.write('#include <opxy/live_input.hpp>\n')
+             if extension.live_input_controls:
+                 out.write(f'static_assert(opxy::live_input::valid_controls({namespace}::input_controls), '
+                           '"Live input controls exceed the choice or caption limits");\n')
++            if extension.live_input_details:
++                out.write(f'static_assert(opxy::live_input::valid_extras({namespace}::input_controls, {namespace}::input_extras), '
++                          '"Live input detail pages exceed the packet or caption limits");\n')
++            # The extension's own choice_caption if it declares one, else live_input.hpp's fallback.
++            out.write(f'namespace {namespace} {{ using opxy::live_input::choice_caption; }}\n'
++                      'const char* opxy::live_input::sdk_live_input_choice_caption(opxy::u32 row, const opxy::u32* choices) '
++                      f'{{ return {namespace}::choice_caption(row, choices); }}\n')
++            out.write('extern "C" const opxy::live_input::Extras* sdk_live_input_extras() __asm__("sdk_live_input_extras");\n'
++                      f'const opxy::live_input::Extras* sdk_live_input_extras() {{ return {details}; }}\n')
+             out.write('extern "C" const opxy::live_input::Controls* sdk_live_input_controls() __asm__("sdk_live_input_controls");\n'
+                       'extern "C" void sdk_live_input_prepare(const opxy::live_input::Parameters&) __asm__("sdk_live_input_prepare");\n'
+                       f'const opxy::live_input::Controls* sdk_live_input_controls() {{ return {controls}; }}\n'
+diff --git a/tooling/native.py b/tooling/native.py
+index d5960155..d54f921e 100644
+--- a/tooling/native.py
++++ b/tooling/native.py
+@@ -1065,7 +1065,16 @@ def service_fallbacks(services, shared=False):
+         fallbacks['live_input'] = dict.fromkeys(('sdk_live_input_publish', 'sdk_live_input_option_bits',
+                                                 'sdk_live_input_rendered', 'sdk_live_input_turn',
+                                                 'sdk_live_input_page', 'sdk_live_input_toggle_page',
+-                                                'sdk_live_input_caption', 'sdk_live_input_page_hint'), 'kit_absent')
++                                                'sdk_live_input_caption', 'sdk_live_input_page_hint',
++                                                'sdk_live_input_tick', 'sdk_live_input_extra_page',
++                                                'sdk_live_input_extra_caption', 'sdk_live_input_extra_hint',
++                                                'sdk_live_input_aux_key', 'sdk_live_input_flash',
++                                                'sdk_live_input_choice_caption'), 'kit_absent')
++    if 'control' in services:
++        # The GUI tick (track_control.cpp) restores live-input choices where the build has them,
++        # and the aux key hook (aux_tracks.cpp) offers External Audio's M2 presses to its detail page.
++        fallbacks.setdefault('live_input', {})['sdk_live_input_tick'] = 'kit_absent'
++        fallbacks['live_input']['sdk_live_input_aux_key'] = 'kit_absent'
+     if 'input_audio' in services:
+         fallbacks.setdefault('input_monitor', {})['sdk_input_monitor_audio'] = 'kit_absent'
+     if 'input_overlay' in services:
